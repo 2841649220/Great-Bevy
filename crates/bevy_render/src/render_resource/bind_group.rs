@@ -90,7 +90,10 @@ impl BindGroupDiligentState {
 
     /// The first binding that failed to bind, when any.
     pub(crate) fn first_failed_binding(&self) -> Option<u32> {
-        match self.first_failed_binding.load(core::sync::atomic::Ordering::Relaxed) {
+        match self
+            .first_failed_binding
+            .load(core::sync::atomic::Ordering::Relaxed)
+        {
             u32::MAX => None,
             binding => Some(binding),
         }

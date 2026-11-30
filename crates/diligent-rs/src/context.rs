@@ -279,22 +279,20 @@ impl DeviceContext {
         }
         let src_size = src.size()?;
         let dst_size = dst.size()?;
-        if src_offset
+        let src_end = src_offset
             .checked_add(size)
-            .is_none_or(|end| end > src_size)
-        {
+            .ok_or(Error::InvalidArgument("copy source range overflows u64"))?;
+        if src_end > src_size {
             return Err(Error::Message(format!(
-                "copy source range {src_offset}..{} exceeds the source buffer size {src_size}",
-                src_offset + size
+                "copy source range {src_offset}..{src_end} exceeds the source buffer size {src_size}"
             )));
         }
-        if dst_offset
-            .checked_add(size)
-            .is_none_or(|end| end > dst_size)
-        {
+        let dst_end = dst_offset.checked_add(size).ok_or(Error::InvalidArgument(
+            "copy destination range overflows u64",
+        ))?;
+        if dst_end > dst_size {
             return Err(Error::Message(format!(
-                "copy destination range {dst_offset}..{} exceeds the destination buffer size {dst_size}",
-                dst_offset + size
+                "copy destination range {dst_offset}..{dst_end} exceeds the destination buffer size {dst_size}"
             )));
         }
         let copy = self
@@ -375,16 +373,25 @@ impl DeviceContext {
     /// The returned [`MappedBuffer`] unmaps the buffer on drop; the map
     /// region covers the whole buffer.
     ///
-    /// The caller must keep `buffer` alive until the returned
-    /// [`MappedBuffer`] is dropped (it holds the buffer's raw pointer; the
-    /// unmap would otherwise hit a released object).
-    pub fn map_buffer<'a>(
+    /// # Safety
+    ///
+    /// No other mapping of `buffer` may be live, even through another context or
+    /// shared native handle. The caller must synchronize prior GPU access and
+    /// prevent GPU writes or overlapping CPU access until the mapping is dropped.
+    /// For a readable mapping, all bytes exposed by [`MappedBuffer::as_slice`]
+    /// must be initialized. `do_not_wait` alone does not establish these guarantees.
+    pub unsafe fn map_buffer<'a>(
         &'a self,
         buffer: &'a Buffer,
         map_type: sys::MAP_TYPE,
         do_not_wait: bool,
     ) -> Result<Option<MappedBuffer<'a>>> {
-        let size = buffer.size()?;
+        let size = usize::try_from(buffer.size()?)
+            .ok()
+            .filter(|&size| size <= isize::MAX as usize)
+            .ok_or(Error::InvalidArgument(
+                "mapped buffer size exceeds the addressable slice length",
+            ))?;
         let map_flags = if do_not_wait {
             sys::_MAP_FLAGS::MAP_FLAG_DO_NOT_WAIT as sys::MAP_FLAGS
         } else {
@@ -413,7 +420,7 @@ impl DeviceContext {
             buffer: buffer.as_raw(),
             map_type,
             data: mapped.cast::<u8>(),
-            size: size as usize,
+            size,
             _marker: PhantomData,
         }))
     }
@@ -428,7 +435,14 @@ impl DeviceContext {
     /// must fence that work before mapping if completion is required.
     ///
     /// The returned [`MappedTexture`] unmaps the subresource on drop.
-    pub fn map_texture_subresource<'a>(
+    ///
+    /// # Safety
+    ///
+    /// No other mapping of this subresource may be live. The caller must
+    /// synchronize prior GPU access and prevent GPU writes or overlapping CPU
+    /// access until the mapping is dropped. Bytes read through the returned raw
+    /// pointers must be initialized and lie within the mapped subresource.
+    pub unsafe fn map_texture_subresource<'a>(
         &'a self,
         texture: &'a Texture,
         mip_level: u32,
@@ -494,10 +508,18 @@ pub struct MappedBuffer<'a> {
 
 impl MappedBuffer<'_> {
     /// The mapped bytes (the whole buffer).
+    ///
+    /// Panics for a write-only mapping, whose previous contents may be undefined.
     pub fn as_slice(&self) -> &[u8] {
+        assert!(
+            self.map_type == sys::_MAP_TYPE::MAP_READ as sys::MAP_TYPE
+                || self.map_type == sys::_MAP_TYPE::MAP_READ_WRITE as sys::MAP_TYPE,
+            "cannot read a write-only buffer mapping"
+        );
         // Safety: the map region covers the whole buffer (the wrapper only
         // ever maps whole buffers) and the mapping is alive until this
-        // object is dropped.
+        // object is dropped. The unsafe map call establishes initialization,
+        // GPU synchronization and exclusive mapping; its size is <= isize::MAX.
         unsafe { std::slice::from_raw_parts(self.data, self.size) }
     }
 
@@ -562,10 +584,11 @@ impl MappedTexture<'_> {
     }
 
     /// The pointer to row `row` (rows are `stride()` bytes apart).
+    ///
+    /// This only computes an address. Dereferencing it requires checking that
+    /// the row and byte range lie within the mapped subresource.
     pub fn row(&self, row: usize) -> *mut u8 {
-        // Safety: the mapping is alive until this object is dropped; the
-        // caller must stay within the mapped region.
-        unsafe { self.data.add(row * self.stride) }
+        self.data.wrapping_add(row.wrapping_mul(self.stride))
     }
 }
 
@@ -581,5 +604,227 @@ impl Drop for MappedTexture<'_> {
         // Safety: the subresource was mapped with `map_type` by this
         // context and is unmapped exactly once here.
         unsafe { unmap(self.context, self.texture, self.mip_level, self.array_slice) };
+    }
+}
+
+#[cfg(test)]
+mod cpu_tests {
+    use super::*;
+    use std::{cell::Cell, sync::OnceLock};
+
+    // These COM-style test objects exercise the production wrapper and real generated
+    // vtable layouts. No driver or native Diligent library is involved.
+    #[repr(C)]
+    struct TestBuffer {
+        interface: sys::IBuffer,
+        desc: sys::BufferDesc,
+        bytes: [u8; 4],
+    }
+
+    #[repr(C)]
+    struct TestContext {
+        interface: sys::IDeviceContext,
+        copies: Cell<usize>,
+        maps: Cell<usize>,
+        unmaps: Cell<usize>,
+    }
+
+    unsafe extern "C" fn release_buffer(
+        object: *mut sys::IObject,
+    ) -> sys::ReferenceCounterValueType {
+        // SAFETY: the interface is the first field and owns this allocation.
+        drop(unsafe { Box::from_raw(object.cast::<TestBuffer>()) });
+        0
+    }
+
+    unsafe extern "C" fn release_context(
+        object: *mut sys::IObject,
+    ) -> sys::ReferenceCounterValueType {
+        // SAFETY: the interface is the first field and owns this allocation.
+        drop(unsafe { Box::from_raw(object.cast::<TestContext>()) });
+        0
+    }
+
+    unsafe extern "C" fn buffer_desc(
+        object: *mut sys::IDeviceObject,
+    ) -> *const sys::DeviceObjectAttribs {
+        // SAFETY: only TestBuffer's vtable points to this method.
+        let buffer = unsafe { &*object.cast::<TestBuffer>() };
+        (&buffer.desc as *const sys::BufferDesc).cast()
+    }
+
+    unsafe extern "C" fn copy_buffer(
+        context: *mut sys::IDeviceContext,
+        _source: *mut sys::IBuffer,
+        _source_offset: u64,
+        _source_transition: sys::RESOURCE_STATE_TRANSITION_MODE,
+        _destination: *mut sys::IBuffer,
+        _destination_offset: u64,
+        _size: u64,
+        _destination_transition: sys::RESOURCE_STATE_TRANSITION_MODE,
+    ) {
+        // SAFETY: only TestContext's vtable points to this method.
+        let context = unsafe { &*context.cast::<TestContext>() };
+        context.copies.set(context.copies.get() + 1);
+    }
+
+    unsafe extern "C" fn map_buffer(
+        context: *mut sys::IDeviceContext,
+        buffer: *mut sys::IBuffer,
+        _map_type: sys::MAP_TYPE,
+        _flags: sys::MAP_FLAGS,
+        data: *mut sys::PVoid,
+    ) {
+        // SAFETY: the test owns both objects and supplies the out parameter.
+        let context = unsafe { &*context.cast::<TestContext>() };
+        context.maps.set(context.maps.get() + 1);
+        unsafe { *data = (*buffer.cast::<TestBuffer>()).bytes.as_mut_ptr().cast() };
+    }
+
+    unsafe extern "C" fn unmap_buffer(
+        context: *mut sys::IDeviceContext,
+        _buffer: *mut sys::IBuffer,
+        _map_type: sys::MAP_TYPE,
+    ) {
+        // SAFETY: only TestContext's vtable points to this method.
+        let context = unsafe { &*context.cast::<TestContext>() };
+        context.unmaps.set(context.unmaps.get() + 1);
+    }
+
+    fn buffer(size: u64) -> Buffer {
+        static VTABLE: OnceLock<sys::IBufferVtbl> = OnceLock::new();
+        let vtable = VTABLE.get_or_init(|| {
+            // SAFETY: this generated vtable contains only nullable function pointers.
+            let mut vtable: sys::IBufferVtbl = unsafe { std::mem::zeroed() };
+            vtable.Object.Release = Some(release_buffer);
+            vtable.DeviceObject.GetDesc = Some(buffer_desc);
+            vtable
+        });
+        // SAFETY: BufferDesc consists of integer fields and nullable pointers.
+        let mut desc: sys::BufferDesc = unsafe { std::mem::zeroed() };
+        desc.Size = size;
+        let object = Box::new(TestBuffer {
+            interface: sys::IBuffer {
+                pVtbl: std::ptr::from_ref(vtable).cast_mut(),
+            },
+            desc,
+            bytes: [1, 2, 3, 4],
+        });
+        // SAFETY: transfers a single owned reference to the production wrapper.
+        unsafe { Buffer::from_raw(Box::into_raw(object).cast()) }
+    }
+
+    fn context() -> DeviceContext {
+        static VTABLE: OnceLock<sys::IDeviceContextVtbl> = OnceLock::new();
+        let vtable = VTABLE.get_or_init(|| {
+            // SAFETY: this generated vtable contains only nullable function pointers.
+            let mut vtable: sys::IDeviceContextVtbl = unsafe { std::mem::zeroed() };
+            vtable.Object.Release = Some(release_context);
+            vtable.DeviceContext.CopyBuffer = Some(copy_buffer);
+            vtable.DeviceContext.MapBuffer = Some(map_buffer);
+            vtable.DeviceContext.UnmapBuffer = Some(unmap_buffer);
+            vtable
+        });
+        let object = Box::new(TestContext {
+            interface: sys::IDeviceContext {
+                pVtbl: std::ptr::from_ref(vtable).cast_mut(),
+            },
+            copies: Cell::new(0),
+            maps: Cell::new(0),
+            unmaps: Cell::new(0),
+        });
+        // SAFETY: transfers a single owned reference to the production wrapper.
+        unsafe { DeviceContext::from_raw(Box::into_raw(object).cast()) }
+    }
+
+    fn state(context: &DeviceContext) -> &TestContext {
+        // SAFETY: all contexts in these tests are live TestContext objects.
+        unsafe { &*context.as_raw().cast::<TestContext>() }
+    }
+
+    #[test]
+    fn copy_overflow_returns_errors_without_calling_native_code() {
+        let context = context();
+        let source = buffer(4);
+        let destination = buffer(4);
+        assert!(context
+            .copy_buffer(&source, u64::MAX, &destination, 0, 4)
+            .is_err());
+        assert!(context
+            .copy_buffer(&source, 0, &destination, u64::MAX, 4)
+            .is_err());
+        assert_eq!(state(&context).copies.get(), 0);
+    }
+
+    #[test]
+    fn copy_range_validation_preserves_exact_boundary_copies() {
+        let context = context();
+        let source = buffer(4);
+        let destination = buffer(4);
+        assert!(context.copy_buffer(&source, 1, &destination, 0, 4).is_err());
+        assert!(context.copy_buffer(&source, 0, &destination, 1, 4).is_err());
+        assert!(context.copy_buffer(&source, 0, &destination, 0, 0).is_err());
+        assert_eq!(state(&context).copies.get(), 0);
+        context.copy_buffer(&source, 0, &destination, 0, 4).unwrap();
+        assert_eq!(state(&context).copies.get(), 1);
+    }
+
+    #[test]
+    fn oversized_mapping_is_rejected_before_calling_native_code() {
+        let context = context();
+        let buffer = buffer(u64::MAX);
+        // SAFETY: no GPU work or other mappings exist; no returned bytes are read.
+        let result = unsafe { context.map_buffer(&buffer, sys::_MAP_TYPE::MAP_READ as _, true) };
+        assert!(result.is_err());
+        assert_eq!(state(&context).maps.get(), 0);
+    }
+
+    #[test]
+    fn write_only_mapping_cannot_produce_a_readable_slice() {
+        let context = context();
+        let buffer = buffer(4);
+        // SAFETY: this mock mapping is exclusive and all four bytes are initialized.
+        let mapped = unsafe { context.map_buffer(&buffer, sys::_MAP_TYPE::MAP_WRITE as _, true) }
+            .unwrap()
+            .unwrap();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mapped.as_slice())).is_err()
+        );
+    }
+
+    #[test]
+    fn readable_mapping_unmaps_exactly_once() {
+        let context = context();
+        let buffer = buffer(4);
+        // SAFETY: this mock mapping is exclusive and all four bytes are initialized.
+        let mapped = unsafe { context.map_buffer(&buffer, sys::_MAP_TYPE::MAP_READ as _, true) }
+            .unwrap()
+            .unwrap();
+        assert_eq!(mapped.as_slice(), &[1, 2, 3, 4]);
+        assert_eq!(mapped.size(), 4);
+        assert_eq!(state(&context).unmaps.get(), 0);
+        drop(mapped);
+        assert_eq!(state(&context).unmaps.get(), 1);
+    }
+
+    #[test]
+    fn row_address_calculation_does_not_require_an_in_bounds_row() {
+        let mut bytes = [0u8; 4];
+        // No native mapping is involved, so this address-only test must not unmap.
+        let mapped = std::mem::ManuallyDrop::new(MappedTexture {
+            context: std::ptr::null_mut(),
+            texture: std::ptr::null_mut(),
+            mip_level: 0,
+            array_slice: 0,
+            data: bytes.as_mut_ptr(),
+            stride: 2,
+            depth_stride: 4,
+            _marker: PhantomData,
+        });
+        assert_eq!(mapped.row(1), bytes.as_mut_ptr().wrapping_add(2));
+        assert_eq!(
+            mapped.row(usize::MAX),
+            bytes.as_mut_ptr().wrapping_add(usize::MAX.wrapping_mul(2))
+        );
     }
 }

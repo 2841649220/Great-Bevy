@@ -976,9 +976,9 @@ impl RenderDevice {
     /// via `diligent_mapping`. M1-4b-1: `MAP_READ`/`MAP_WRITE` buffers get
     /// `USAGE_STAGING` + the matching `CPUAccessFlags` so the readback paths
     /// can `MapBuffer(MAP_READ)` their staging side; everything else is
-    /// `USAGE_DEFAULT` (updated via `UpdateBuffer`), or `USAGE_IMMUTABLE`
-    /// when initial data is provided. The engine rejects CPU access flags on
-    /// static/default buffers (BufferBase.cpp:95), so the access flags are
+    /// `USAGE_DEFAULT` (updated via `UpdateBuffer`). Initial data does not
+    /// change these usage guarantees. The engine rejects CPU access flags on
+    /// default buffers (BufferBase.cpp:95), so the access flags are
     /// only ever set on the staging usage.
     fn create_diligent_buffer(
         &self,
@@ -987,11 +987,9 @@ impl RenderDevice {
     ) -> Option<DiligentHandle<diligent_rs::Buffer>> {
         let device = self.diligent_device()?;
         let bind_flags = diligent_mapping::buffer_usage_to_bind_flags(desc.usage);
-        let usage = if initial_data.is_some() {
-            sys::_USAGE::USAGE_IMMUTABLE as sys::USAGE
-        } else {
-            diligent_mapping::buffer_usage_to_usage(desc.usage)
-        };
+        // Initial data does not make a wgpu-compatible buffer immutable: callers
+        // may still update COPY_DST buffers or write STORAGE buffers from shaders.
+        let usage = diligent_mapping::buffer_usage_to_usage(desc.usage);
         let name = format!("bevy_{}", desc.label.map_or("buffer", |l| l));
         // M1-4b-1: the readback pool's COPY_DST|MAP_READ buffers (and the
         // diagnostic timestamp buffers) now create with USAGE_STAGING +
@@ -1224,39 +1222,8 @@ impl RenderDevice {
         map_mode: crate::render_resource::MapMode,
         callback: impl FnOnce(Result<(), BufferAsyncError>) + Send + 'static,
     ) {
-        let result = self.map_buffer_inner(buffer, map_mode);
+        let result = buffer.map_async_blocking(map_mode);
         callback(result);
-    }
-
-    fn map_buffer_inner(
-        &self,
-        buffer: &BufferSlice,
-        map_mode: crate::render_resource::MapMode,
-    ) -> Result<(), BufferAsyncError> {
-        let Some(context) = self.diligent_context.as_deref() else {
-            return Err(BufferAsyncError);
-        };
-        let Some(diligent) = buffer.buffer().diligent() else {
-            return Err(BufferAsyncError);
-        };
-        let _guard = diligent_registry::context_guard();
-        let map_type = match map_mode {
-            crate::render_resource::MapMode::Read => sys::_MAP_TYPE::MAP_READ,
-            crate::render_resource::MapMode::Write => sys::_MAP_TYPE::MAP_WRITE,
-        } as sys::MAP_TYPE;
-        self.wait_for_gpu().map_err(|err| {
-            bevy_log::warn!("diligent: waiting before buffer map failed: {err}");
-            BufferAsyncError
-        })?;
-        let mapped = context
-            .map_buffer(diligent, map_type, true)
-            .map_err(|_| BufferAsyncError)?;
-        let Some(mapped) = mapped else {
-            return Err(BufferAsyncError);
-        };
-        let data = mapped.as_slice().to_vec();
-        buffer.buffer().store_mapped(data);
-        Ok(())
     }
 
     // Rounds up `row_bytes` to be a multiple of

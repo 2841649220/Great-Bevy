@@ -794,14 +794,18 @@ pub(crate) fn collect_screenshots(world: &mut World) {
         // M1-4b-2 review, fix 1: `MapTextureSubresource` is an
         // immediate-context call - serialize it.
         let _guard = crate::renderer::diligent_registry::context_guard();
-        let mapped = match context.map_texture_subresource(
-            staging,
-            0,
-            0,
-            diligent_rs::diligent_sys::bindings::_MAP_TYPE::MAP_READ
-                as diligent_rs::diligent_sys::bindings::MAP_TYPE,
-            true,
-        ) {
+        // SAFETY: the screenshot fence completed the staging copy; this state
+        // owns the staging texture and the context guard covers map/read/unmap.
+        let mapped = match unsafe {
+            context.map_texture_subresource(
+                staging,
+                0,
+                0,
+                diligent_rs::diligent_sys::bindings::_MAP_TYPE::MAP_READ
+                    as diligent_rs::diligent_sys::bindings::MAP_TYPE,
+                true,
+            )
+        } {
             Ok(Some(mapped)) => mapped,
             Ok(None) => {
                 // The fence reported completion but the map is not visible
@@ -823,37 +827,37 @@ pub(crate) fn collect_screenshots(world: &mut World) {
             continue;
         };
         let sender = sender.clone();
-        let stride = mapped.stride();
-        // Immediately move the data to CPU memory (the map must not be held
-        // across frames); the padded-row strip runs in the async task.
-        let mut result = Vec::with_capacity(stride * height as usize);
-        for row in 0..height {
-            // SAFETY: `mapped` is a live subresource mapping (dropped right after
-            // this loop) and `MappedTextureSubresource::row` yields a pointer to at
-            // full `stride`-byte row of it, so the slice is in bounds and is copied
-            // out before the mapping is released.
-            result.extend_from_slice(unsafe {
-                core::slice::from_raw_parts(mapped.row(row as usize), stride)
-            });
+        use crate::render_resource::texture_readback::{ReadbackLayout, ReadbackLayoutDescriptor};
+        let row_bytes = u64::from(width) * pixel_size as u64;
+        let Some(buffer_size) = row_bytes.checked_mul(u64::from(height)) else {
+            continue;
+        };
+        let Ok(layout) = ReadbackLayout::new(ReadbackLayoutDescriptor {
+            buffer_size,
+            offset: 0,
+            bytes_per_row: row_bytes,
+            rows_per_image: height,
+            row_bytes,
+            rows: height,
+            layers: 1,
+            origin: [0, 0],
+        }) else {
+            continue;
+        };
+        let mut result = vec![0; layout.buffer_size()];
+        // SAFETY: the fence completed this staging copy. The checked layout reads
+        // initialized pixel bytes only and packs directly into the CPU image.
+        if let Err(err) =
+            unsafe { layout.copy_layer(mapped.as_ptr(), mapped.stride(), 0, &mut result) }
+        {
+            warn!("diligent: screenshot row packing failed: {err}");
+            continue;
         }
         drop(mapped);
         state.pending_fence_value = 0;
         state.pending_frames = 0;
 
         let finish = async move {
-            let initial_row_bytes = width as usize * pixel_size;
-            let buffered_row_bytes = stride;
-            if buffered_row_bytes != initial_row_bytes {
-                let mut take_offset = buffered_row_bytes;
-                let mut place_offset = initial_row_bytes;
-                for _ in 1..height {
-                    result.copy_within(take_offset..take_offset + buffered_row_bytes, place_offset);
-                    take_offset += buffered_row_bytes;
-                    place_offset += initial_row_bytes;
-                }
-                result.truncate(initial_row_bytes * height as usize);
-            }
-
             if let Err(e) = sender.send((
                 entity,
                 Image::new(

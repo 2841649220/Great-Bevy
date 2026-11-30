@@ -766,7 +766,7 @@ mod tests {
         };
         assert_eq!(
             binding_type_to_resource_type(&uniform),
-Some(
+            Some(
                 sys::_SHADER_RESOURCE_TYPE::SHADER_RESOURCE_TYPE_CONSTANT_BUFFER
                     as sys::SHADER_RESOURCE_TYPE
             )
@@ -778,7 +778,7 @@ Some(
         };
         assert_eq!(
             binding_type_to_resource_type(&readonly),
-Some(
+            Some(
                 sys::_SHADER_RESOURCE_TYPE::SHADER_RESOURCE_TYPE_BUFFER_SRV
                     as sys::SHADER_RESOURCE_TYPE
             )

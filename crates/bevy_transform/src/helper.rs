@@ -1,7 +1,7 @@
 //! System parameter for computing up-to-date [`GlobalTransform`]s.
 
 use bevy_ecs::{
-    entity::EntityNotSpawnedError,
+    entity::{EntityHashSet, EntityNotSpawnedError},
     hierarchy::ChildOf,
     prelude::Entity,
     query::QueryEntityError,
@@ -25,6 +25,8 @@ pub struct TransformHelper<'w, 's> {
 
 impl<'w, 's> TransformHelper<'w, 's> {
     /// Computes the [`GlobalTransform`] of the given entity from the [`Transform`] component on it and its ancestors.
+    ///
+    /// Returns [`ComputeGlobalTransformError::HierarchyCycle`] if the ancestor chain contains a cycle.
     pub fn compute_global_transform(
         &self,
         entity: Entity,
@@ -35,8 +37,13 @@ impl<'w, 's> TransformHelper<'w, 's> {
             .map_err(|err| map_error(err, false))?;
 
         let mut global_transform = GlobalTransform::from(*transform);
+        let mut visited = EntityHashSet::default();
+        visited.insert(entity);
 
         for entity in self.parent_query.iter_ancestors(entity) {
+            if !visited.insert(entity) {
+                return Err(ComputeGlobalTransformError::HierarchyCycle(entity));
+            }
             let transform = self
                 .transform_query
                 .get(entity)
@@ -77,6 +84,9 @@ pub enum ComputeGlobalTransformError {
     /// This probably means that your hierarchy has been improperly maintained.
     #[error("The ancestor is missing: {0}")]
     MalformedHierarchy(EntityNotSpawnedError),
+    /// An entity occurs more than once in the ancestor chain.
+    #[error("The hierarchy contains a cycle involving entity {0:?}")]
+    HierarchyCycle(Entity),
 }
 
 #[cfg(test)]
@@ -90,7 +100,7 @@ mod tests {
 
     use crate::{
         components::{GlobalTransform, Transform},
-        helper::TransformHelper,
+        helper::{ComputeGlobalTransformError, TransformHelper},
         plugins::TransformPlugin,
     };
 
@@ -113,6 +123,47 @@ mod tests {
                 .with_rotation(Quat::from_rotation_x(TAU / 2.))
                 .with_scale(Vec3::splat(0.3)),
         ]);
+    }
+
+    #[test]
+    fn cyclic_ancestor_chain_returns_an_error() {
+        let mut world = bevy_ecs::world::World::new();
+        let a = world.spawn(Transform::IDENTITY).id();
+        let b = world.spawn((Transform::IDENTITY, ChildOf(a))).id();
+        world.entity_mut(a).insert(ChildOf(b));
+        let leaf = world.spawn((Transform::IDENTITY, ChildOf(a))).id();
+
+        let mut state = SystemState::<TransformHelper>::new(&mut world);
+        let helper = state.get(&world).unwrap();
+        for entity in [a, b, leaf] {
+            assert!(matches!(
+                helper.compute_global_transform(entity),
+                Err(ComputeGlobalTransformError::HierarchyCycle(cycle)) if cycle == a || cycle == b
+            ));
+        }
+    }
+
+    #[test]
+    fn shared_ancestors_are_valid_across_computations() {
+        let mut world = bevy_ecs::world::World::new();
+        let root = world.spawn(Transform::from_xyz(1.0, 0.0, 0.0)).id();
+        let a = world
+            .spawn((Transform::from_xyz(0.0, 2.0, 0.0), ChildOf(root)))
+            .id();
+        let b = world
+            .spawn((Transform::from_xyz(0.0, 0.0, 3.0), ChildOf(root)))
+            .id();
+
+        let mut state = SystemState::<TransformHelper>::new(&mut world);
+        let helper = state.get(&world).unwrap();
+        assert_eq!(
+            helper.compute_global_transform(a).unwrap().translation(),
+            Vec3::new(1.0, 2.0, 0.0)
+        );
+        assert_eq!(
+            helper.compute_global_transform(b).unwrap().translation(),
+            Vec3::new(1.0, 0.0, 3.0)
+        );
     }
 
     fn match_transform_propagation_systems_inner(transforms: Vec<Transform>) {

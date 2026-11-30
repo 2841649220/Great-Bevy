@@ -7,16 +7,19 @@
 
 ## 1. 当前状态
 
+2026-10-12 更新：M8 的问题、修复设计、CPU 回归与剩余限制见
+[`2026-10-12-review.md`](2026-10-12-review.md)。下文 M6/M7 数据保留为历史证据，不代表本轮重新执行。
+
 | 维度 | 状态 | 证据 |
 |---|---|---|
-| 工作区编译 | ✅ 通过 | `cargo check -j 4 --workspace --all-targets` → exit 0，0 error（M7 修复编译错误后复跑 2m59s；推送后对同一代码状态再跑 1m03s，均为热缓存。参考：M6 记录冷缓存全量 4m54s） |
-| 编译告警 | ⚠️ 本轮触碰文件归零，存量 10 处上游 deprecation | M7 触碰的 26 个文件在 `cargo check` 中 0 告警（`bevy_render` 的 lib 与 test 目标已按包确认为 0）。全工作区仍有 10 处 `deprecated`，全部位于**本轮未触碰**的文件：**std 常量改名**（`std::f32::INFINITY/MAX/NEG_INFINITY/EPSILON` → 关联常量）与 **`Atomic::fetch_update` → `try_update`**——`bevy_ui/src/ui_node.rs`(5)、`bevy_ecs/src/world/identifier.rs:36`、`bevy_picking/src/window.rs:46`、`bevy_math/src/primitives/half_space.rs:149`、`bevy_core_pipeline/src/core_3d/mod.rs:487`、`bevy_sprite_render/src/sprite_mesh/sprite_material.rs:272`。根因是工具链升级：当前 rustc **1.99.0**（2026-09-28），上一轮记录为 1.98.1，这批弃用与本轮改动无关。上一轮「全工作区 0 条真实告警」的结论在当前工具链下不可复现，据此修正 |
-| 核心 crate 测试 | ✅ 通过（M6 数据，M7 未复跑） | `cargo test --no-fail-fast -p bevy_ecs -p bevy_tasks -p bevy_transform` → 11 个目标，**1410 passed / 0 failed / 5 ignored**。M7 只改 `bevy_render` 与 `diligent-rs` 且这三个 crate 未被触及；`bevy_render` 自身测试目标因需链接 Diligent 静态库在本机不可跑（§4.2），故本轮无新增测试证据 |
+| 工作区编译 | ✅ M8 通过 | `cargo check -j 4 --workspace --all-targets` → exit 0，0 error，50.90s（最终热缓存检查） |
+| 编译告警 | ⚠️ M8 保留存量 10 处上游 deprecation 及原生构建诊断 | 当前 rustc **1.99.0**，项目 MSRV **1.95**；弃用来自 std 常量改名及 `Atomic::fetch_update`，位于 bevy_ui、bevy_ecs、bevy_picking、bevy_math、bevy_core_pipeline、bevy_sprite_render。保留旧 API 的 MSRV 兼容性；不宣称全工作区零告警 |
+| 核心 crate 测试 | ✅ M8 变换、渲染库及 GPU 传输回归通过 | `bevy_transform --lib` 串行/多线程各 **16 passed**，CPU runner **23 passed**；渲染库包含两项真实 DX12 GPU 回归，共 **68 passed / 0 ignored**，均 0 failed。这些集合有重叠，不相加为独立用例数。M6 核心 ECS/tasks/transform **1410 passed / 5 ignored** 为历史结果 |
 | 开发态运行效率 | ✅ 已修复 | `Cargo.toml` 补 `[profile.dev]` / `[profile.dev.package."*"]`；构建日志由 `[unoptimized + debuginfo]` 变为 `[optimized + debuginfo]` |
-| 格式与换行 | ⚠️ 本轮改动全洁，存量 2 文件未洁 | 本轮触碰的文件 `cargo fmt -p <pkg> -- --check` 全部通过；`git ls-files --eol` 显示改动文件均 `w/lf`，与 `.gitattributes` 一致，无换行 churn。不洁清单（**均为本轮未触碰文件**）：`bevy_render/src/render_resource/bind_group.rs:90`、`bevy_render/src/renderer/diligent_mapping.rs:766,778`；范围与检查方式见 §4.6 |
+| 格式与换行 | ✅ M8 所改代码通过 | `cargo fmt -p bevy_render -p bevy_transform -- --check`、所改 diligent-rs 文件与 runner 的 rustfmt 检查、`git diff --check` 通过。M7 记录的 bind_group.rs / diligent_mapping.rs 两处存量格式也已清理；未宣称全仓格式已验证 |
 | 注释语言 | ✅ 统一英文 | `crates/` 内仅剩上游日文按键名与 `bevy_reflect` Unicode 测试标识符 |
-| Clippy 告警 | ⚠️ 未清零 | 272 条（`bevy_render` 的 Diligent 迁移代码为主），清单见第 4 节 |
-| 全量测试 | ⚠️ 未跑全 | 示例二进制链接 Diligent 静态库受本机 16 GB 内存限制 |
+| Clippy 告警 | ⚠️ M8 检查通过，告警未清零 | 对 bevy_render / bevy_transform 的 all-targets 检查 exit 0；bevy_render lib 177、lib test 218（177 重复）、build script 8 条。M6 的 272 条计数为历史数据 |
+| 全量测试 | ⚠️ M8 未运行全工作区测试 | 原生链接阻塞已修复，渲染库测试程序成功产出；本轮没有重跑全部示例与其他 crate 测试 |
 
 ---
 
@@ -31,6 +34,7 @@
 | M5 | 全工作区验证 | 全仓 | 完成 |
 | M6 | 逐模块审查、告警归零与开发态运行效率治理 | fork 自有代码 + 构建配置 | 完成（见 §3.4、§4） |
 | M7 | Diligent 后端资源生命周期、映射栅栏与上下文锁重入 | `bevy_render` Diligent 路径 + `diligent-rs` | 完成（见 §3.5；无 GPU 运行期证据，见 §4.2/§4.5） |
+| M8 | 纹理传输边界、映射契约、共享读回、层级查询与原生构建 | `bevy_render` + `diligent-rs` + `bevy_transform` | 已修复，CPU 与 DX12 传输回归通过；范围和限制见 [本轮报告](2026-10-12-review.md) |
 
 ---
 
@@ -83,7 +87,7 @@
 | 主题 | 位置 | 修复 |
 |---|---|---|
 | **dev 全链路 `opt-level = 0`** | `Cargo.toml` | 新增 `[profile.dev] opt-level = 1` 与 `[profile.dev.package."*"] opt-level = 3`。此前 dev 构建下 ECS 查询迭代器、变换传播与整个渲染后端（均在依赖中）全部未优化，引擎实测比 release 慢一个数量级——这是“运行不高效”的根因 |
-| 未启用仓库自带的快速构建配置 | `.cargo/config.toml`（新建，gitignored） | 启用 `config_fast_builds.toml` 的 Windows LLD 链接器；已用 `rustc -C linker=rust-lld.exe` 冒烟验证 |
+| 快速构建配置（历史 M6，M8 已修正） | `.cargo/config.toml`（gitignored） | M6 启用 Windows LLD，仅对不含 Diligent 的目标验证；M8 实际复现 `/GL` 不兼容，撤下本机强制配置并修复 `.cargo/config_fast_builds.toml` 模板 |
 | 逐帧读环境变量 | `bevy_render::renderer::diligent_draw` | `std::env::var_os("DILIGENT_RS_NO_RESOLVE")` 原在 `begin_tracked_render_pass`（每帧多次）内共 2 处 → 提为 `OnceLock` 缓存（Windows 下 `var_os` 每次取进程环境锁并分配） |
 | registry 读路径被 `Mutex` 串行化 | `bevy_render::renderer::diligent_registry` | 4 个 `Mutex<HashMap>` → `RwLock<HashMap>`：`resolve_*` 位于逐 draw 热路径（`set_vertex_buffer`/`set_index_buffer`/间接绘制），读远多于写 |
 
@@ -107,22 +111,28 @@
 
 ---
 
+### 3.6 纹理传输与层级查询（M8）
+
+完整问题表及修复方案见 [M8 报告](2026-10-12-review.md)。本轮修复上传数据越界风险、错误的 immutable buffer usage、映射读写与长度约束、纹理复制布局和捕获时机、循环层级查询，以及复制错误处理中的整数溢出。
+优化包括共享不可变 BufferView、复用每帧标脏工作集、截图直接打包有效像素；增加可独立运行的渲染 CPU 回归工具，避免把原生链接限制当作无法验证任何渲染逻辑的理由。
+原生构建另修复 LLD 与 MSVC `/GL` 对象不兼容、缓存读取失败误判及首次缺库后不重试的问题。真实 GPU 回归还发现并修复了数组纹理的原生维度标记错误。
+
+---
+
 ## 4. 已知限制（未完成项）
 
-1. **Clippy 告警 272 条**（clippy 1.98，集中在 `bevy_render` 的 Diligent 迁移代码；**该计数为 M6 时点**，工具链已升至 1.99.0 后未复测，M7 未新增 clippy 运行）：
+1. **存量 Clippy 告警**：M8 已对 bevy_render / bevy_transform 复测，结果见 §1。以下 **272 条为 M6 时点**（clippy 1.98，集中在 `bevy_render` 的 Diligent 迁移代码）的历史分布：
    - `doc_markdown` 100 条（文档反引号）、`std_instead_of_core` 35 条（`core::io` 未稳定，**有意保留**）、
    - `arc_with_non_send_sync` 24 条、`result_large_err` 12 条、`is_multiple_of` 6 条，以及示例/工具类零散告警。
-2. **`cargo test --workspace` 未跑全**：示例二进制链接 ~70 MB Diligent 静态库（LTCG）受本机内存/磁盘限制；库与核心测试目标全部通过。
+2. **`cargo test --workspace` 未跑全**：M8 未运行全工作区测试。旧轮次的示例链接曾报内存/磁盘不足；本轮实际发现的是 LLD 与 `/GL` 不兼容，已修复并通过渲染库原生链接及 68 项测试，不能继续用旧限制说明本轮所有目标的状态。
 3. **registry 仍返回裸指针，安全性依赖调用方的借用**（M7 部分收敛）：`RegistryRegistration` 消除了「条目随累计创建无限增长」与「已析构资源的指针永久留存」，但 `resolve_*` 依旧返回 `*mut`，注册表自身不提供强引用。
    因此仍要求：查询期间使用方持有 wrapper 借用（`BindGroupEntry` 在 `create_bind_group` 期间借用、逐 draw 经 `BufferSlice`/`TextureView` 借用）。若未来出现「跨线程在 resolve 之后才使用裸指针」的路径，需要改为 `Weak` + `upgrade()` 返回强引用。
    另有两点存量特性：进程级 `OnceLock` 使多个 device 共享同一张表（按全局唯一 id 键控，故不会互相命中）；`define_atomic_id!` 的 `fetch_add` 单调发号、id 永不复用。
 4. **`Cargo.lock` 未纳入版本控制**：`.gitignore` 忽略 `Cargo.lock`（继承自上游“库”定位），但本仓库交付引擎与示例，构建不可复现、依赖会漂移。建议 `git add -f Cargo.lock` 并移除该忽略规则（属仓库策略变更，待确认）。
-5. **LLD 链接 Diligent 静态库未验证**：`third_party/diligent-build` 中的 `DiligentCore.lib`（565 MB）以 MSVC LTCG（`/GL`）构建，LLD 对 LTCG 目标文件支持有限。M6/M7 两轮都只验证了不链接 Diligent 的目标（全工作区 `cargo check`、`bevy_ecs`/`bevy_tasks`/`bevy_transform` 测试可执行文件成功链接）。若链接 Diligent 的目标失败，删除 `.cargo/config.toml` 即可回退（代价是链接变慢，不影响正确性）。
-6. **存量 `cargo fmt --check` 不洁（2 文件，本轮未触碰）**：`bevy_render/src/render_resource/bind_group.rs:90`、`bevy_render/src/renderer/diligent_mapping.rs:766,778`。
-   **检查范围说明**：本机无法运行全仓 `cargo fmt --all --check`——rustfmt 会因 Windows 命令行长度上限失败（`文件名或扩展名太长。 (os error 206)`），故存量清单只能按包统计；本轮涉及的 6 个包已逐包检查，除上述两文件外均干净。上一轮清单里的 `render_resource/texture.rs`、`diligent_draw.rs:652`、`diligent-rs/examples/triangle.rs` 在本轮被修改后已转为干净，`diligent_mapping.rs` 是新暴露的存量项。
-   diff 形态（match 臂尾逗号、链式调用换行）符合 rustfmt 版本漂移特征：`rustfmt.toml` 固定 `style_edition = "2021"`，当前 rustfmt 为 **1.10.0-stable**（随 rustc 1.99.0），上一轮记录为 1.9.0-stable。**依旧有意不执行 `cargo fmt`**：会产生与本轮无关的大面积 diff，需先确认基准 rustfmt 版本。
+5. **MSVC `/GL` 静态库需要 MSVC linker**：M8 实际确认 LLD 无法读取 `DiligentCore.lib` 的 LTCG 对象。已撤下本机 ignored `.cargo/config.toml` 中的 LLD 配置，并同步修改可提交的 `.cargo/config_fast_builds.toml` 模板；默认 MSVC 已成功链接渲染测试程序。若再次启用 LLD，需先重编不含 `/GL` 的原生库。
+6. **格式验证范围有限**：M8 已修复 M7 记录的 bind_group.rs / diligent_mapping.rs 两个格式问题。所涉及的 Bevy 包逐包格式检查通过；diligent-rs 仅对触碰的 context.rs / lib.rs 运行 rustfmt，未批量改写其他源码与示例。全仓一次性 `cargo fmt --all --check` 在 M7 曾受 Windows 命令行长度限制（os error 206），本轮没有重新宣称全仓全洁。
 7. **`CONTEXT_LOCK` 全局串行化**：`diligent_registry::context_guard()` 为每一次 Diligent 立即上下文调用加全局 `Mutex`。diligent-rs 明确记录立即上下文**非线程安全**（引擎录制到单条 D3D12 命令列表），故当前串行化是**正确性所需**；但渲染世界调度是多线程的，这是渲染录制的结构性瓶颈。M7 只把它改成「同一线程可重入」，使整-pass 持锁与逐命令持锁不再自死锁，**并未改变跨线程互斥**。彻底消除需让渲染图在单线程上录制，属架构级改动，未做。
-8. **M7 改动无 GPU 运行期证据**：fence 等待、可重入上下文锁、`clear_buffer` 的真实 `UpdateBuffer` 路径、以及 feature mask 收回后受影响插件（`bevy_solari` 的光线查询、时间戳诊断）的降级行为，都只有类型检查级验证。受 §4.2 的链接限制，本机连 `bevy_render` 的测试二进制也无法产出；这些路径需要能在目标机运行示例后才能确认。
+8. **GPU 验证范围有限**：M8 首次通过真实 DX12 上的有初始数据缓冲区更新、fence 后映射、非零 mip/数组纹理上传与裁剪读回。完整渲染 pass、MSAA、截图、`clear_buffer` 及受 feature mask 影响的插件降级行为仍缺运行期证据。CPU 读回桥接的命令顺序与持久化限制见 [M8 报告](2026-10-12-review.md)。
 
 ---
 

@@ -8,7 +8,8 @@
 # ## LLD
 #
 # LLD is a linker from the LLVM project that supports Linux, Windows, macOS, and Wasm. It has the greatest
-# platform support and the easiest installation process. It is enabled by default in this file for Windows. 
+# platform support and the easiest installation process. This fork keeps the default MSVC linker on Windows
+# because its DiligentCore library contains MSVC LTCG (/GL) objects that LLD cannot consume.
 # LLD is the default linker in Rust itself for Linux, so no configuration is needed.
 # On macOS, the default linker yields higher performance than LLD and is used instead.
 #
@@ -140,8 +141,9 @@ rustflags = [
 # cargo install -f cargo-binutils
 # rustup component add llvm-tools
 # ```
-linker = "rust-lld.exe"
-rustdocflags = ["-Clinker=rust-lld.exe"]
+# Only enable LLD after rebuilding DiligentCore without MSVC /GL.
+# linker = "rust-lld.exe"
+# rustdocflags = ["-Clinker=rust-lld.exe"]
 rustflags = [
   # Nightly
   # "-Zshare-generics=n", # This needs to be off if you use dynamic linking on Windows.

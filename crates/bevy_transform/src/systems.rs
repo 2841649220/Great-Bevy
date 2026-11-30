@@ -126,6 +126,8 @@ pub fn mark_dirty_trees(
     mut transforms: Query<&mut TransformTreeChanged>,
     parents: Query<&ChildOf>,
     static_optimizations: Res<StaticTransformOptimizations>,
+    // Reuse the set across frames and visit shared ancestor chains only once per frame.
+    #[cfg(not(feature = "multi_threaded"))] mut visited: Local<bevy_ecs::entity::EntityHashSet>,
     // Cached allocations for multi-threaded parallel implementation
     #[cfg(feature = "multi_threaded")] mut shared_bitset: Local<
         alloc::vec::Vec<core::sync::atomic::AtomicU64>,
@@ -146,14 +148,13 @@ pub fn mark_dirty_trees(
 
     // Simple serial implementation that iterates changed entities and traverses the tree.
     #[cfg(not(feature = "multi_threaded"))]
-    let mut visited = alloc::collections::BTreeSet::new();
+    visited.clear();
     #[cfg(not(feature = "multi_threaded"))]
     for entity in changed.iter().chain(orphaned.read()) {
         let mut next = entity;
-        visited.clear();
         loop {
             if !visited.insert(next) {
-                warn!("Hierarchy cycle detected while marking transform tree for entity {next:?}");
+                // A shared ancestor or a cycle has already been handled in this frame.
                 break;
             }
             let Ok(mut tree) = transforms.get_mut(next) else {
@@ -881,6 +882,72 @@ mod test {
     use bevy_tasks::{ComputeTaskPool, TaskPool};
 
     use crate::systems::*;
+
+    #[test]
+    fn added_deep_tree_and_later_root_changes_propagate() {
+        ComputeTaskPool::get_or_init(TaskPool::default);
+        let mut app = App::new();
+        app.insert_resource(StaticTransformOptimizations::default());
+        app.add_systems(
+            Update,
+            (
+                mark_dirty_trees,
+                sync_simple_transforms,
+                propagate_parent_transforms,
+            )
+                .chain(),
+        );
+        let root = app
+            .world_mut()
+            .spawn(Transform::from_translation(Vec3::X))
+            .id();
+        let mut leaf = root;
+        const DEPTH: usize = 2048;
+        for _ in 0..DEPTH {
+            leaf = app
+                .world_mut()
+                .spawn((Transform::from_translation(Vec3::X), ChildOf(leaf)))
+                .id();
+        }
+
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<GlobalTransform>(leaf)
+                .unwrap()
+                .translation(),
+            Vec3::X * (DEPTH + 1) as f32
+        );
+        app.world_mut()
+            .get_mut::<Transform>(root)
+            .unwrap()
+            .translation = Vec3::Y;
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<GlobalTransform>(leaf)
+                .unwrap()
+                .translation(),
+            Vec3::X * DEPTH as f32 + Vec3::Y
+        );
+    }
+
+    #[test]
+    fn marking_an_added_cyclic_tree_terminates() {
+        ComputeTaskPool::get_or_init(TaskPool::default);
+        let mut app = App::new();
+        app.insert_resource(StaticTransformOptimizations::default());
+        app.add_systems(Update, mark_dirty_trees);
+        let a = app.world_mut().spawn(Transform::IDENTITY).id();
+        let b = app
+            .world_mut()
+            .spawn((Transform::IDENTITY, ChildOf(a)))
+            .id();
+        app.world_mut().entity_mut(a).insert(ChildOf(b));
+        app.update();
+        app.world_mut().get_mut::<Transform>(a).unwrap().translation = Vec3::X;
+        app.update();
+    }
 
     #[test]
     fn correct_parent_removed() {

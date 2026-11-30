@@ -89,7 +89,11 @@ mod tests {
     #[test]
     fn factory_d3d12_resolves() {
         let factory = EngineFactoryD3D12::d3d12();
-        assert!(factory.is_ok(), "factory creation failed: {:?}", factory.err());
+        assert!(
+            factory.is_ok(),
+            "factory creation failed: {:?}",
+            factory.err()
+        );
     }
 
     /// Factory -> device + context creation must succeed and the device
@@ -151,8 +155,7 @@ mod tests {
                 16,
                 diligent_sys::bindings::_BIND_FLAGS::BIND_UNIFORM_BUFFER
                     as diligent_sys::bindings::BIND_FLAGS,
-                diligent_sys::bindings::_USAGE::USAGE_DEFAULT
-                    as diligent_sys::bindings::USAGE,
+                diligent_sys::bindings::_USAGE::USAGE_DEFAULT as diligent_sys::bindings::USAGE,
                 0,
                 None,
             )
@@ -197,7 +200,9 @@ mod tests {
             .expect("texture");
 
         let default_srv = texture
-            .get_default_view(sys::_TEXTURE_VIEW_TYPE::TEXTURE_VIEW_SHADER_RESOURCE as sys::TEXTURE_VIEW_TYPE)
+            .get_default_view(
+                sys::_TEXTURE_VIEW_TYPE::TEXTURE_VIEW_SHADER_RESOURCE as sys::TEXTURE_VIEW_TYPE,
+            )
             .expect("default SRV");
         assert!(!default_srv.as_ptr().is_null());
 
@@ -370,7 +375,9 @@ mod tests {
 
         assert!(device.create_shader_spirv("s", &[], stage).is_err());
         assert!(device.create_shader_spirv("s", &[1, 2, 3], stage).is_err());
-        assert!(device.create_shader_spirv("s", &[1, 2, 3, 4], stage).is_err());
+        assert!(device
+            .create_shader_spirv("s", &[1, 2, 3, 4], stage)
+            .is_err());
     }
 
     /// MSAA texture creation: a SampleCount 4 texture reports back
@@ -493,10 +500,12 @@ mod tests {
         context.flush();
         fence.wait(1).expect("wait for the copy");
 
-        let mapped = context
-            .map_buffer(&staging, sys::_MAP_TYPE::MAP_READ as sys::MAP_TYPE, false)
-            .expect("map must not fail")
-            .expect("synchronous map must succeed");
+        // SAFETY: the fence completed the initialized copy and no other map exists.
+        let mapped = unsafe {
+            context.map_buffer(&staging, sys::_MAP_TYPE::MAP_READ as sys::MAP_TYPE, false)
+        }
+        .expect("map must not fail")
+        .expect("synchronous map must succeed");
         assert_eq!(mapped.as_slice(), &data[..], "readback data must match");
         drop(mapped);
         drop(staging);
@@ -550,16 +559,18 @@ mod tests {
         context.flush();
         fence.wait(1).expect("wait for the copy");
 
-        let mapped = context
-            .map_texture_subresource(
+        // SAFETY: the fence completed the copy and this staging subresource is exclusive.
+        let mapped = unsafe {
+            context.map_texture_subresource(
                 &staging,
                 0,
                 0,
                 sys::_MAP_TYPE::MAP_READ as sys::MAP_TYPE,
                 false,
             )
-            .expect("map must not fail")
-            .expect("synchronous map must succeed");
+        }
+        .expect("map must not fail")
+        .expect("synchronous map must succeed");
         let stride = mapped.stride();
         assert!(stride >= 8 * 4, "stride must cover a row: {stride}");
         for y in 0..2usize {
@@ -590,15 +601,11 @@ mod tests {
         let staging = device
             .create_staging_buffer("readback_dnw", 64)
             .expect("staging buffer");
-        let result = context.map_buffer(
-            &staging,
-            sys::_MAP_TYPE::MAP_READ as sys::MAP_TYPE,
-            true,
-        );
-        assert!(
-            result.is_ok(),
-            "DO_NOT_WAIT map must not fail"
-        );
+        // SAFETY: this fresh buffer has no GPU work or other mappings; no bytes are read.
+        let result = unsafe {
+            context.map_buffer(&staging, sys::_MAP_TYPE::MAP_READ as sys::MAP_TYPE, true)
+        };
+        assert!(result.is_ok(), "DO_NOT_WAIT map must not fail");
         // Drop the mapped view before the buffer (the map borrows the
         // buffer's raw pointer; unmapping a released buffer is UB).
         drop(result);
@@ -624,7 +631,10 @@ mod tests {
         // An empty library serializes to a (possibly empty) blob without
         // error; the write side stays available for the post-L4 disk path.
         let blob = cache.get_data().expect("GetData");
-        assert!(!blob.is_empty(), "D3D12 pipeline library blob should be non-empty");
+        assert!(
+            !blob.is_empty(),
+            "D3D12 pipeline library blob should be non-empty"
+        );
 
         // PSO creation with the cache in the `pPSOCache` slot must succeed
         // and store/load through the cache (a smoke smoke - the engine's

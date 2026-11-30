@@ -100,7 +100,9 @@ impl core::error::Error for BufferAsyncError {}
 pub enum MapMode {
     /// Map only for reading
     Read,
-    /// Map only for writing
+    /// Map only for writing. The immutable readback facade currently rejects this
+    /// mode; use [`RenderQueue::write_buffer`](crate::renderer::RenderQueue::write_buffer)
+    /// for uploads.
     Write,
 }
 
@@ -369,7 +371,8 @@ pub struct CommandEncoder {
 
 struct PendingBufferMap {
     buffer: Buffer,
-    size: u64,
+    mode: MapMode,
+    range: core::ops::Range<u64>,
     callback: std::sync::Mutex<Box<dyn FnOnce(Result<(), BufferAsyncError>) + Send + 'static>>,
 }
 
@@ -420,30 +423,10 @@ impl CommandEncoder {
     /// Fences the recorded work, maps `pending.buffer`, and stores the bytes
     /// for `get_mapped_range`.
     fn run_pending_map(&self, pending: &PendingBufferMap) -> Result<(), BufferAsyncError> {
-        let Some(context) = self.context() else {
-            return Err(BufferAsyncError);
-        };
-        let Some(buffer) = pending.buffer.diligent() else {
-            return Err(BufferAsyncError);
-        };
-        let _guard = crate::renderer::diligent_registry::context_guard();
-        self.render_device.wait_for_gpu().map_err(|err| {
-            bevy_log::warn!("diligent: waiting before buffer map failed: {err}");
-            BufferAsyncError
-        })?;
-        let mapped = context
-            .map_buffer(
-                buffer,
-                sys_map_type_read(),
-                true, // the fence above completed the recorded copy
-            )
-            .map_err(|_| BufferAsyncError)?;
-        let Some(mapped) = mapped else {
-            return Err(BufferAsyncError);
-        };
-        let data = mapped.as_slice()[..pending.size as usize].to_vec();
-        pending.buffer.store_mapped(data);
-        Ok(())
+        pending
+            .buffer
+            .slice(pending.range.clone())
+            .map_async_blocking(pending.mode)
     }
 
     /// Begins recording of a render pass.
@@ -507,14 +490,15 @@ impl CommandEncoder {
     pub fn map_buffer_on_submit(
         &mut self,
         buffer: &Buffer,
-        _mode: MapMode,
-        _bounds: impl core::ops::RangeBounds<BufferAddress>,
+        mode: MapMode,
+        bounds: impl core::ops::RangeBounds<BufferAddress>,
         callback: impl FnOnce(Result<(), BufferAsyncError>) + Send + 'static,
     ) {
-        let size = buffer.size();
+        let slice = buffer.slice(bounds);
         self.pending_maps.push(PendingBufferMap {
             buffer: buffer.clone(),
-            size,
+            mode,
+            range: slice.offset()..slice.offset() + slice.size().get(),
             callback: std::sync::Mutex::new(Box::new(callback)),
         });
     }
@@ -546,26 +530,28 @@ impl CommandEncoder {
         }
     }
 
-    /// Copies `copy_size` bytes from a texture to a buffer.
+    /// Copies a texture region into a readback buffer.
     ///
-    /// M1-4b-2: the diligent copy API has no texture-to-buffer direction -
-    /// the copy is recorded as a pending readback on the destination buffer,
-    /// which `BufferSlice::map_async` executes through a same-format staging
-    /// texture (in command order on the immediate context).
+    /// This backend supports this operation for COPY_DST | MAP_READ buffers.
+    /// It captures staging copies in command order and packs the requested byte
+    /// layout when the destination is mapped; other destination usages are rejected.
     pub fn copy_texture_to_buffer(
         &mut self,
         source: TexelCopyTextureInfo<'_>,
         destination: TexelCopyBufferInfo<'_>,
-        _copy_size: Extent3d,
+        copy_size: Extent3d,
     ) {
-        let _ = _copy_size;
-        *destination.buffer.pending_readback.lock().unwrap() =
-            Some(crate::texture::TextureReadbackPending {
-                device: self.render_device.clone(),
-                source: source.texture.clone(),
-                mip_level: source.mip_level,
-                array_slice: source.origin.z,
-            });
+        let buffer = destination.buffer;
+        let _guard = crate::renderer::diligent_registry::context_guard();
+        match crate::texture::TextureReadbackPending::capture(
+            &self.render_device,
+            source,
+            destination,
+            copy_size,
+        ) {
+            Ok(pending) => buffer.pending_readback.lock().unwrap().push(pending),
+            Err(err) => bevy_log::warn!("diligent: copy_texture_to_buffer failed: {err}"),
+        }
     }
 
     /// Copies `copy_size` bytes from a buffer to a texture.
@@ -713,11 +699,6 @@ impl CommandEncoder {
             );
         }
     }
-}
-
-fn sys_map_type_read() -> diligent_rs::diligent_sys::bindings::MAP_TYPE {
-    diligent_rs::diligent_sys::bindings::_MAP_TYPE::MAP_READ
-        as diligent_rs::diligent_sys::bindings::MAP_TYPE
 }
 
 /// A render pass recording directly on the diligent immediate context.

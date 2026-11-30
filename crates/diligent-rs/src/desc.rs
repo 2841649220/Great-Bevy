@@ -92,7 +92,9 @@ pub fn engine_d3d12_with_validation(level: ValidationLevel) -> sys::EngineD3D12C
     // TEMP-DIAG-M2A2: GPU-based validation to catch the device-removal
     // trigger (the render-pass/resolve path that faults the AMD iGPU).
     if std::env::var_os("DILIGENT_RS_GBV").is_some() {
-        ci.D3D12ValidationFlags |= sys::_D3D12_VALIDATION_FLAGS::D3D12_VALIDATION_FLAG_ENABLE_GPU_BASED_VALIDATION as sys::D3D12_VALIDATION_FLAGS;
+        ci.D3D12ValidationFlags |=
+            sys::_D3D12_VALIDATION_FLAGS::D3D12_VALIDATION_FLAG_ENABLE_GPU_BASED_VALIDATION
+                as sys::D3D12_VALIDATION_FLAGS;
     }
     ci.CPUDescriptorHeapAllocationSize = [8192, 2048, 1024, 1024];
     ci.GPUDescriptorHeapSize = [16384, 1024];
@@ -113,10 +115,10 @@ pub fn swap_chain(width: u32, height: u32) -> sys::SwapChainDesc {
     let mut d: sys::SwapChainDesc = unsafe { std::mem::zeroed() };
     d.Width = width;
     d.Height = height;
-    d.ColorBufferFormat =
-        sys::_TEXTURE_FORMAT::TEX_FORMAT_RGBA8_UNORM_SRGB as sys::TEXTURE_FORMAT;
+    d.ColorBufferFormat = sys::_TEXTURE_FORMAT::TEX_FORMAT_RGBA8_UNORM_SRGB as sys::TEXTURE_FORMAT;
     d.DepthBufferFormat = sys::_TEXTURE_FORMAT::TEX_FORMAT_D32_FLOAT as sys::TEXTURE_FORMAT;
-    d.Usage = sys::_SWAP_CHAIN_USAGE_FLAGS::SWAP_CHAIN_USAGE_RENDER_TARGET as sys::SWAP_CHAIN_USAGE_FLAGS;
+    d.Usage =
+        sys::_SWAP_CHAIN_USAGE_FLAGS::SWAP_CHAIN_USAGE_RENDER_TARGET as sys::SWAP_CHAIN_USAGE_FLAGS;
     d.PreTransform = sys::_SURFACE_TRANSFORM::SURFACE_TRANSFORM_OPTIMAL as sys::SURFACE_TRANSFORM;
     d.BufferCount = 2;
     d.DefaultDepthValue = 1.0;
@@ -188,8 +190,8 @@ pub fn layout_element(
     // Auto offset / stride - the engine packs the elements itself.
     e.RelativeOffset = crate::handle::LAYOUT_ELEMENT_AUTO;
     e.Stride = crate::handle::LAYOUT_ELEMENT_AUTO;
-    e.Frequency =
-        sys::_INPUT_ELEMENT_FREQUENCY::INPUT_ELEMENT_FREQUENCY_PER_VERTEX as sys::INPUT_ELEMENT_FREQUENCY;
+    e.Frequency = sys::_INPUT_ELEMENT_FREQUENCY::INPUT_ELEMENT_FREQUENCY_PER_VERTEX
+        as sys::INPUT_ELEMENT_FREQUENCY;
     e
 }
 
@@ -218,8 +220,8 @@ pub const DEFAULT_SAMPLE_MASK: u32 = 0xFFFF_FFFF;
 ///
 /// `array_size` of 0/1 creates a plain 2D texture, `> 1` a 2D array.
 /// `mip_levels` 0 asks the engine to generate the full chain. Texture
-/// dimension is fixed to `RESOURCE_DIM_TEX_2D`; 3D textures are outside
-/// this wrapper's scope. `ImmediateContextMask` is set to context 0.
+/// dimension follows the array size; 3D textures are outside this wrapper's
+/// scope. `ImmediateContextMask` is set to context 0.
 /// `sample_count` 0/1 = single-sample, `> 1` = multisampled (MSAA); the
 /// engine validates the count against the format's MSAA support. No CPU
 /// access.
@@ -234,11 +236,15 @@ pub fn texture(
     sample_count: u32,
 ) -> sys::TextureDesc {
     let mut d: sys::TextureDesc = unsafe { std::mem::zeroed() };
-    d.Type = sys::_RESOURCE_DIMENSION::RESOURCE_DIM_TEX_2D as sys::RESOURCE_DIMENSION;
+    d.Type = if array_size > 1 {
+        sys::_RESOURCE_DIMENSION::RESOURCE_DIM_TEX_2D_ARRAY
+    } else {
+        sys::_RESOURCE_DIMENSION::RESOURCE_DIM_TEX_2D
+    } as sys::RESOURCE_DIMENSION;
     d.Width = width;
     d.Height = height;
     d.__bindgen_anon_1 = sys::TextureDesc__bindgen_ty_1 {
-        ArraySize: array_size,
+        ArraySize: array_size.max(1),
     };
     d.Format = format;
     d.MipLevels = mip_levels;
@@ -257,13 +263,26 @@ pub fn texture(
 /// [`DeviceContext::map_texture_subresource`](crate::DeviceContext::map_texture_subresource)).
 /// The format and dimensions must match the source texture's subresource.
 pub fn staging_texture(width: u32, height: u32, format: sys::TEXTURE_FORMAT) -> sys::TextureDesc {
-    let mut d = texture(width, height, 1, 1, format, 0, sys::_USAGE::USAGE_STAGING as sys::USAGE, 1);
+    let mut d = texture(
+        width,
+        height,
+        1,
+        1,
+        format,
+        0,
+        sys::_USAGE::USAGE_STAGING as sys::USAGE,
+        1,
+    );
     d.CPUAccessFlags = sys::_CPU_ACCESS_FLAGS::CPU_ACCESS_READ as sys::CPU_ACCESS_FLAGS;
     d
 }
 
 /// `TextureSubResData` pointing at CPU-side contents for one subresource.
-pub fn texture_subres_data(data: &[u8], row_stride: u64, depth_stride: u64) -> sys::TextureSubResData {
+pub fn texture_subres_data(
+    data: &[u8],
+    row_stride: u64,
+    depth_stride: u64,
+) -> sys::TextureSubResData {
     let mut d: sys::TextureSubResData = unsafe { std::mem::zeroed() };
     d.pData = data.as_ptr().cast();
     d.Stride = row_stride;
@@ -290,8 +309,8 @@ pub fn texture_view(
     let mut d: sys::TextureViewDesc = unsafe { std::mem::zeroed() };
     d.ViewType = view_type;
     d.TextureDim = sys::_RESOURCE_DIMENSION::RESOURCE_DIM_UNDEFINED as sys::RESOURCE_DIMENSION;
-    d.Format = format_override
-        .unwrap_or(sys::_TEXTURE_FORMAT::TEX_FORMAT_UNKNOWN as sys::TEXTURE_FORMAT);
+    d.Format =
+        format_override.unwrap_or(sys::_TEXTURE_FORMAT::TEX_FORMAT_UNKNOWN as sys::TEXTURE_FORMAT);
     d.MostDetailedMip = first_mip;
     d.NumMipLevels = num_mips;
     d.__bindgen_anon_1 = sys::TextureViewDesc__bindgen_ty_1 {
@@ -332,9 +351,8 @@ pub fn sampler(
     d.AddressW = address_w;
     d.Flags = sys::_SAMPLER_FLAGS::SAMPLER_FLAG_NONE as sys::SAMPLER_FLAGS;
     d.MaxAnisotropy = max_anisotropy;
-    d.ComparisonFunc = comparison_func.unwrap_or(
-        sys::_COMPARISON_FUNCTION::COMPARISON_FUNC_NEVER as sys::COMPARISON_FUNCTION,
-    );
+    d.ComparisonFunc = comparison_func
+        .unwrap_or(sys::_COMPARISON_FUNCTION::COMPARISON_FUNC_NEVER as sys::COMPARISON_FUNCTION);
     d.MinLOD = min_lod;
     d.MaxLOD = max_lod;
     d
@@ -351,7 +369,10 @@ mod tests {
     #[test]
     fn engine_d3d12_with_validation_sets_expected_fields() {
         let off = engine_d3d12_with_validation(ValidationLevel::Off);
-        assert!(!off._EngineCreateInfo.EnableValidation, "Off disables validation");
+        assert!(
+            !off._EngineCreateInfo.EnableValidation,
+            "Off disables validation"
+        );
         let off_flags = off.D3D12ValidationFlags;
         assert_eq!(
             off_flags
@@ -362,7 +383,10 @@ mod tests {
         );
 
         let l1 = engine_d3d12_with_validation(ValidationLevel::Level1);
-        assert!(l1._EngineCreateInfo.EnableValidation, "Level1 enables validation");
+        assert!(
+            l1._EngineCreateInfo.EnableValidation,
+            "Level1 enables validation"
+        );
         assert_ne!(
             l1.D3D12ValidationFlags
                 & sys::_D3D12_VALIDATION_FLAGS::D3D12_VALIDATION_FLAG_BREAK_ON_CORRUPTION
@@ -379,7 +403,10 @@ mod tests {
         );
 
         let l2 = engine_d3d12_with_validation(ValidationLevel::Level2);
-        assert!(l2._EngineCreateInfo.EnableValidation, "Level2 enables validation");
+        assert!(
+            l2._EngineCreateInfo.EnableValidation,
+            "Level2 enables validation"
+        );
         assert_ne!(
             l2.D3D12ValidationFlags
                 & sys::_D3D12_VALIDATION_FLAGS::D3D12_VALIDATION_FLAG_ENABLE_GPU_BASED_VALIDATION
@@ -395,5 +422,32 @@ mod tests {
     fn validation_level_default_follows_build_profile() {
         let default = ValidationLevel::default();
         assert_eq!(default.enabled(), cfg!(debug_assertions));
+    }
+
+    #[test]
+    fn texture_descriptor_preserves_plain_and_array_dimensions() {
+        for array_size in [0, 1, 2, 6] {
+            let descriptor = texture(
+                8,
+                8,
+                array_size,
+                2,
+                sys::_TEXTURE_FORMAT::TEX_FORMAT_RGBA8_UNORM as _,
+                0,
+                sys::_USAGE::USAGE_DEFAULT as _,
+                1,
+            );
+            let expected = if array_size > 1 {
+                sys::_RESOURCE_DIMENSION::RESOURCE_DIM_TEX_2D_ARRAY
+            } else {
+                sys::_RESOURCE_DIMENSION::RESOURCE_DIM_TEX_2D
+            } as sys::RESOURCE_DIMENSION;
+            assert_eq!(descriptor.Type, expected);
+            // SAFETY: texture() initializes this union with its ArraySize field.
+            assert_eq!(
+                unsafe { descriptor.__bindgen_anon_1.ArraySize },
+                array_size.max(1)
+            );
+        }
     }
 }

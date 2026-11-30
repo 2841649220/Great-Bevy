@@ -5,6 +5,9 @@ use core::ops::{Deref, RangeBounds};
 use std::sync::Mutex;
 use wgpu_types::{BufferAddress, BufferUsages};
 
+pub use super::buffer_data::BufferView;
+use super::buffer_data::{mapped_view, slice_range, MappedBufferData};
+
 define_atomic_id!(BufferId);
 
 /// A GPU-accessible buffer.
@@ -35,12 +38,10 @@ pub struct Buffer {
     pub(crate) device_handle: Option<DiligentHandle<diligent_rs::RenderDevice>>,
     /// The mapped readback data (set by `RenderDevice::map_buffer` /
     /// `CommandEncoder::map_buffer_on_submit`; cleared by `unmap`).
-    pub(crate) mapped: Arc<Mutex<Option<Vec<u8>>>>,
+    pub(crate) mapped: Arc<Mutex<Option<MappedBufferData>>>,
     /// A pending texture readback (set by `CommandEncoder::copy_texture_to_buffer`;
-    /// executed by `BufferSlice::map_async` - the diligent copy API has no
-    /// texture-to-buffer direction, so the readback stages through a
-    /// same-format texture).
-    pub(crate) pending_readback: Arc<Mutex<Option<crate::texture::TextureReadbackPending>>>,
+    /// packed by `BufferSlice::map_async` from same-format staging textures).
+    pub(crate) pending_readback: Arc<Mutex<Vec<crate::texture::TextureReadbackPending>>>,
 }
 
 impl core::fmt::Debug for Buffer {
@@ -63,23 +64,8 @@ impl Buffer {
     /// contents indicated by `bounds`, in bytes.
     #[track_caller]
     pub fn slice(&self, bounds: impl RangeBounds<BufferAddress>) -> BufferSlice<'_> {
-        let start = match bounds.start_bound() {
-            core::ops::Bound::Included(&b) => b,
-            core::ops::Bound::Excluded(&b) => b + 1,
-            core::ops::Bound::Unbounded => 0,
-        };
-        let end = match bounds.end_bound() {
-            core::ops::Bound::Included(&b) => b + 1,
-            core::ops::Bound::Excluded(&b) => b,
-            core::ops::Bound::Unbounded => self.size,
-        };
-        assert!(
-            end > start && end <= self.size,
-            "slice {}..{} is out of range for buffer of size {}",
-            start,
-            end,
-            self.size
-        );
+        let core::ops::Range { start, end } = slice_range(self.size, bounds)
+            .expect("buffer slice bounds overflow or are empty, reversed, or out of range");
         let size = end - start;
         BufferSlice {
             inner: WgpuBufferSlice {
@@ -128,8 +114,15 @@ impl Buffer {
     }
 
     /// Stores the mapped readback data (consumed by `get_mapped_range`).
-    pub(crate) fn store_mapped(&self, data: Vec<u8>) {
+    pub(crate) fn store_mapped(
+        &self,
+        data: Vec<u8>,
+        range: core::ops::Range<u64>,
+    ) -> Result<(), crate::render_resource::BufferAsyncError> {
+        let data =
+            MappedBufferData::new(data, range).ok_or(crate::render_resource::BufferAsyncError)?;
         *self.mapped.lock().unwrap() = Some(data);
+        Ok(())
     }
 
     /// The Diligent buffer, when this instance has one.
@@ -208,19 +201,10 @@ impl<'a> BufferSlice<'a> {
     /// have been mapped via `map_buffer_on_submit`/`RenderDevice::map_buffer`).
     #[track_caller]
     pub fn get_mapped_range(&self) -> BufferView {
-        let data = self
-            .inner
-            .buffer
-            .mapped
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("tried to call get_mapped_range on an unmapped buffer");
-        BufferView {
-            data: data[self.inner.offset as usize
-                ..self.inner.offset as usize + self.inner.size.get() as usize]
-                .to_vec(),
-        }
+        mapped_view(
+            &self.inner.buffer.mapped,
+            self.inner.offset..self.inner.offset + self.inner.size.get(),
+        )
     }
 
     /// Maps the buffer to host memory and invokes the callback with the
@@ -228,8 +212,8 @@ impl<'a> BufferSlice<'a> {
     ///
     /// When a texture readback was recorded for this buffer via
     /// `CommandEncoder::copy_texture_to_buffer`, the readback is executed
-    /// here (the copy is recorded on the immediate context in command order,
-    /// after the work that produced the texture contents).
+    /// here (the texture contents were captured when the copy was encoded).
+    /// Write mappings and buffers without MAP_READ usage return an error.
     pub fn map_async(
         &self,
         mode: crate::render_resource::MapMode,
@@ -239,13 +223,22 @@ impl<'a> BufferSlice<'a> {
         callback(result);
     }
 
-    fn map_async_blocking(
+    pub(crate) fn map_async_blocking(
         &self,
         mode: crate::render_resource::MapMode,
     ) -> Result<(), crate::render_resource::BufferAsyncError> {
         let buffer = self.inner.buffer;
-        if let Some(pending) = buffer.pending_readback.lock().unwrap().take() {
-            return crate::texture::execute_texture_readback(&pending, buffer);
+        // Write mappings cannot be represented by the immutable readback snapshot.
+        // Reject them before consuming a pending copy or reading undefined native bytes.
+        if !matches!(mode, crate::render_resource::MapMode::Read)
+            || !buffer.usage.contains(BufferUsages::MAP_READ)
+        {
+            return Err(crate::render_resource::BufferAsyncError);
+        }
+        let range = self.inner.offset..self.inner.offset + self.inner.size.get();
+        let _guard = crate::renderer::diligent_registry::context_guard();
+        if buffer.mapped.lock().unwrap().is_some() {
+            return Err(crate::render_resource::BufferAsyncError);
         }
         let Some(context) = buffer.context() else {
             return Err(crate::render_resource::BufferAsyncError);
@@ -256,32 +249,30 @@ impl<'a> BufferSlice<'a> {
         let Some(device) = buffer.device_handle.as_deref() else {
             return Err(crate::render_resource::BufferAsyncError);
         };
-        let map_type = match mode {
-            crate::render_resource::MapMode::Read => {
-                diligent_rs::diligent_sys::bindings::_MAP_TYPE::MAP_READ as _
-            }
-            crate::render_resource::MapMode::Write => {
-                diligent_rs::diligent_sys::bindings::_MAP_TYPE::MAP_WRITE as _
-            }
-        };
-        // M1-4b-2 review, fix 1: the direct `MapBuffer` is an
-        // immediate-context call - serialize it (the texture-readback path
-        // above takes its own guard inside `execute_texture_readback`, so
-        // this guard must stay scoped to the direct map).
-        let _guard = crate::renderer::diligent_registry::context_guard();
+        let map_type = diligent_rs::diligent_sys::bindings::_MAP_TYPE::MAP_READ as _;
         crate::renderer::render_device::wait_for_gpu(device, context).map_err(|err| {
             bevy_log::warn!("diligent: waiting before buffer map failed: {err}");
             crate::render_resource::BufferAsyncError
         })?;
-        let mapped = context
-            .map_buffer(diligent, map_type, true)
+        // SAFETY: the fence completed prior GPU work, the context guard excludes
+        // new commands and overlapping mappings, and this MAP_READ buffer stays
+        // borrowed through the initialized CPU snapshot and native unmap.
+        let mapped = unsafe { context.map_buffer(diligent, map_type, true) }
             .map_err(|_| crate::render_resource::BufferAsyncError)?;
         let Some(mapped) = mapped else {
             return Err(crate::render_resource::BufferAsyncError);
         };
-        let data = mapped.as_slice().to_vec();
-        buffer.store_mapped(data);
-        Ok(())
+        let mut data = mapped.as_slice().to_vec();
+        drop(mapped);
+        let pending = core::mem::take(&mut *buffer.pending_readback.lock().unwrap());
+        for readback in &pending {
+            if let Err(err) = readback.apply(&mut data) {
+                bevy_log::warn!("diligent: texture readback failed: {err}");
+                *buffer.pending_readback.lock().unwrap() = pending;
+                return Err(crate::render_resource::BufferAsyncError);
+            }
+        }
+        buffer.store_mapped(data, range)
     }
 }
 
@@ -299,27 +290,5 @@ impl<'a> From<BufferSlice<'a>> for crate::render_resource::BufferBinding<'a> {
 impl<'a> From<BufferSlice<'a>> for crate::render_resource::BindingResource<'a> {
     fn from(value: BufferSlice<'a>) -> Self {
         crate::render_resource::BindingResource::Buffer(value.into())
-    }
-}
-
-/// A read-only view of a mapped buffer's bytes.
-#[derive(Debug)]
-pub struct BufferView {
-    data: Vec<u8>,
-}
-
-impl Deref for BufferView {
-    type Target = [u8];
-
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        &self.data
-    }
-}
-
-impl AsRef<[u8]> for BufferView {
-    #[inline]
-    fn as_ref(&self) -> &[u8] {
-        &self.data
     }
 }

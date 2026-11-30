@@ -3,6 +3,8 @@ pub(crate) mod diligent_features;
 pub(crate) mod diligent_mapping;
 pub(crate) mod diligent_pso;
 pub(crate) mod diligent_registry;
+#[cfg(all(test, target_os = "windows"))]
+mod diligent_transfer_tests;
 mod render_context;
 /// The M2a SRB/bind-group helpers (apply_dynamic_offsets,
 /// set_inline_constants, ImmediateSrb) are consumed by the pass recording
@@ -300,43 +302,91 @@ fn diligent_upload_texture(
     data_layout: wgpu_types::TexelCopyBufferLayout,
     size: wgpu_types::Extent3d,
 ) -> Result<(), String> {
+    use crate::render_resource::texture_readback::{
+        ReadbackLayout, ReadbackLayoutDescriptor, TextureCopyRegion,
+    };
     let format = destination.texture.format();
     let (block_width, block_height) = format.block_dimensions();
-    let bytes_per_block = format.block_copy_size(None).unwrap_or(0) as u32;
-    let blocks_per_row = size.width.div_ceil(block_width);
-    let row_bytes = data_layout
-        .bytes_per_row
-        .unwrap_or(blocks_per_row * bytes_per_block) as u64;
-    let rows = size.height.div_ceil(block_height) as u64;
-    let depth_stride = data_layout
-        .rows_per_image
-        .map(|rows| rows as u64 * row_bytes)
-        .unwrap_or(rows * row_bytes);
-    let (min_z, max_z, slice) = match destination.texture.dimension() {
-        wgpu_types::TextureDimension::D3 => (
+    if destination.texture.sample_count() != 1
+        || !destination
+            .texture
+            .usage()
+            .contains(wgpu_types::TextureUsages::COPY_DST)
+    {
+        return Err("texture uploads require a single-sample COPY_DST texture".into());
+    }
+    let texture_size = destination.texture.size();
+    let is_volume = destination.texture.dimension() == wgpu_types::TextureDimension::D3;
+    TextureCopyRegion {
+        texture_size: [
+            texture_size.width,
+            texture_size.height,
+            texture_size.depth_or_array_layers,
+        ],
+        is_volume,
+        mip_level: destination.mip_level,
+        mip_level_count: destination.texture.mip_level_count(),
+        origin: [
+            destination.origin.x,
+            destination.origin.y,
             destination.origin.z,
-            destination.origin.z + size.depth_or_array_layers,
-            0,
-        ),
-        _ => (0, 1, destination.origin.z),
-    };
+        ],
+        extent: [size.width, size.height, size.depth_or_array_layers],
+        block_dimensions: [block_width, block_height],
+    }
+    .validate()?;
+    let bytes_per_block = format
+        .block_copy_size(None)
+        .ok_or("texture format has no copyable byte layout")?;
+    let row_bytes = u64::from(size.width.div_ceil(block_width)) * u64::from(bytes_per_block);
+    let rows = size.height.div_ceil(block_height);
+    if (rows > 1 || size.depth_or_array_layers > 1) && data_layout.bytes_per_row.is_none() {
+        return Err("multi-row texture uploads require bytes_per_row".into());
+    }
+    if size.depth_or_array_layers > 1 && data_layout.rows_per_image.is_none() {
+        return Err("multi-image texture uploads require rows_per_image".into());
+    }
+    let bytes_per_row = data_layout
+        .bytes_per_row
+        .map(u64::from)
+        .unwrap_or(row_bytes);
+    if !data_layout
+        .offset
+        .is_multiple_of(u64::from(bytes_per_block))
+        || !bytes_per_row.is_multiple_of(u64::from(bytes_per_block))
+    {
+        return Err("texture upload offset and pitch must align to the format block size".into());
+    }
+    let layout = ReadbackLayout::new(ReadbackLayoutDescriptor {
+        buffer_size: data.len() as u64,
+        offset: data_layout.offset,
+        bytes_per_row,
+        rows_per_image: data_layout.rows_per_image.unwrap_or(rows),
+        row_bytes,
+        rows,
+        layers: size.depth_or_array_layers,
+        origin: [0, 0],
+    })?;
     // SAFETY: `TextureSubResData` is a plain-old-data FFI aggregate (two raw
     // pointers and three `Uint64`s). All-zero is the documented "no source
-    // buffer" form (`pSrcBuffer` null, `SrcOffset` 0) and every field is se
-    // below: `pData`/`Stride`/`DepthStride` from the caller's byte slice and
+    // buffer" form (`pSrcBuffer` null, `SrcOffset` 0) and every field is set
+    // below: `pData`/`Stride`/`DepthStride` from the validated byte slice and
     // layout, with `pSrcBuffer` explicitly nulled.
     let mut subres: sys::TextureSubResData = unsafe { std::mem::zeroed() };
-    subres.pData = data.as_ptr().cast();
-    subres.Stride = row_bytes;
-    subres.DepthStride = depth_stride;
+    subres.Stride = layout.bytes_per_row() as u64;
+    subres.DepthStride = layout.layer_stride() as u64;
     subres.pSrcBuffer = std::ptr::null_mut();
     let box_ = sys::Box {
         MinX: destination.origin.x,
         MinY: destination.origin.y,
-        MinZ: min_z,
+        MinZ: if is_volume { destination.origin.z } else { 0 },
         MaxX: destination.origin.x + size.width,
         MaxY: destination.origin.y + size.height,
-        MaxZ: max_z,
+        MaxZ: if is_volume {
+            destination.origin.z + size.depth_or_array_layers
+        } else {
+            1
+        },
     };
     // SAFETY: `context` is a live diligent-rs `DeviceContext` wrapper (the
     // caller holds the immediate context), so its raw pointer and vtable are
@@ -348,23 +398,37 @@ fn diligent_upload_texture(
             .as_ref()
             .ok_or("IDeviceContext::UpdateTexture missing from vtable")?
     };
-    // Safety: `data` is valid for the duration of the call (the engine
-    // copies it into the upload heap) and the box/strides were derived from
-    // the caller's size/origin/layout.
-    unsafe {
-        update(
-            context.as_raw(),
-            texture,
-            destination.mip_level,
-            slice,
-            &box_,
-            &subres,
-            sys::_RESOURCE_STATE_TRANSITION_MODE::RESOURCE_STATE_TRANSITION_MODE_TRANSITION
-                as sys::RESOURCE_STATE_TRANSITION_MODE,
-            sys::_RESOURCE_STATE_TRANSITION_MODE::RESOURCE_STATE_TRANSITION_MODE_TRANSITION
-                as sys::RESOURCE_STATE_TRANSITION_MODE,
-        )
+    // D3 textures upload a volume; array textures upload each subresource separately.
+    let uploads = if is_volume {
+        1
+    } else {
+        size.depth_or_array_layers
     };
+    for layer in 0..uploads {
+        let offset = layout.offset() + layer as usize * layout.layer_stride();
+        // SAFETY: the layout check bounds the complete upload footprint by data.len(),
+        // including its initial offset and every image pitch. The box is within the mip,
+        // and data stays borrowed while the engine copies it into the upload heap.
+        unsafe {
+            subres.pData = data.as_ptr().add(offset).cast();
+            update(
+                context.as_raw(),
+                texture,
+                destination.mip_level,
+                if is_volume {
+                    0
+                } else {
+                    destination.origin.z + layer
+                },
+                &box_,
+                &subres,
+                sys::_RESOURCE_STATE_TRANSITION_MODE::RESOURCE_STATE_TRANSITION_MODE_TRANSITION
+                    as sys::RESOURCE_STATE_TRANSITION_MODE,
+                sys::_RESOURCE_STATE_TRANSITION_MODE::RESOURCE_STATE_TRANSITION_MODE_TRANSITION
+                    as sys::RESOURCE_STATE_TRANSITION_MODE,
+            )
+        };
+    }
     Ok(())
 }
 

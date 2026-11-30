@@ -583,14 +583,17 @@ fn map_staging(
             let Some(diligent) = buffer.diligent() else {
                 return Err("readback buffer has no diligent side".into());
             };
-            let mapped = context
-                .map_buffer(diligent, map_type, true)
+            // SAFETY: the readback fence completed before this function was called;
+            // staging is not reused until the result is delivered, and the context
+            // guard serializes map, CPU read and unmap against command recording.
+            let mapped = unsafe { context.map_buffer(diligent, map_type, true) }
                 .map_err(|e| e.to_string())?;
             Ok(mapped.map(|mapped| Vec::from(mapped.as_slice())))
         }
         ReadbackStaging::Texture(texture) => {
-            let mapped = context
-                .map_texture_subresource(texture, 0, 0, map_type, true)
+            // SAFETY: the fence completed this staging copy and the context guard
+            // keeps this subresource exclusively mapped until the CPU copy finishes.
+            let mapped = unsafe { context.map_texture_subresource(texture, 0, 0, map_type, true) }
                 .map_err(|e| e.to_string())?;
             let Some(mapped) = mapped else {
                 return Ok(None);
@@ -606,14 +609,34 @@ fn map_staging(
                     return Ok(None);
                 }
             };
-            let height = desc.Height as usize;
-            let mut data = Vec::with_capacity(stride * height);
-            for row in 0..height {
-                // Safety: the mapping is alive; each row is `stride` bytes.
-                data.extend_from_slice(unsafe {
-                    core::slice::from_raw_parts(mapped.row(row), stride)
-                });
-            }
+            use crate::render_resource::texture_readback::{
+                ReadbackLayout, ReadbackLayoutDescriptor,
+            };
+            let format =
+                diligent_rs::format::from_diligent(desc.Format).map_err(|err| err.to_string())?;
+            let (block_width, block_height) = format.block_dimensions();
+            let block_bytes = format
+                .block_copy_size(None)
+                .ok_or("readback texture format has no byte layout")?;
+            let rows = desc.Height.div_ceil(block_height);
+            let row_bytes = u64::from(desc.Width.div_ceil(block_width)) * u64::from(block_bytes);
+            let buffer_size = (stride as u64)
+                .checked_mul(u64::from(rows))
+                .ok_or("readback size overflows")?;
+            let layout = ReadbackLayout::new(ReadbackLayoutDescriptor {
+                buffer_size,
+                offset: 0,
+                bytes_per_row: stride as u64,
+                rows_per_image: rows,
+                row_bytes,
+                rows,
+                layers: 1,
+                origin: [0, 0],
+            })?;
+            let mut data = vec![0; layout.buffer_size()];
+            // SAFETY: the fence completed this mapped staging subresource. Only
+            // meaningful format-block bytes are read; output padding stays zero.
+            unsafe { layout.copy_layer(mapped.as_ptr(), stride, 0, &mut data) }?;
             drop(mapped);
             Ok(Some(data))
         }

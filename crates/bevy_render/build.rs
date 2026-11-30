@@ -109,10 +109,16 @@ fn copy_up_to_date(copy: &Path, source: &Path) -> bool {
     if !copy.is_file() {
         return false;
     }
-    if copy.metadata().ok().map(|m| m.len()) != source.metadata().ok().map(|m| m.len()) {
+    let (Ok(copy_metadata), Ok(source_metadata)) = (copy.metadata(), source.metadata()) else {
+        return false;
+    };
+    if copy_metadata.len() != source_metadata.len() {
         return false;
     }
-    content_hash(copy) == content_hash(source)
+    match (content_hash(copy), content_hash(source)) {
+        (Some(copy_hash), Some(source_hash)) => copy_hash == source_hash,
+        _ => false,
+    }
 }
 
 fn main() {
@@ -139,19 +145,17 @@ fn main() {
 /// diligent-rs proper during the M1-4 dependency cleanup.
 #[cfg(target_os = "windows")]
 fn emit_windows_diligent_links(manifest_dir: &Path) {
+    let candidates = diligent_core_candidates(manifest_dir);
     // Re-export DiligentCore under a bevy-unique name + search path (see the
     // module docs: the plain `-l static=DiligentCore` from the dependency
     // metadata is not reliable on downstream binary links).
-    if let Some(source) = diligent_core_candidates(manifest_dir)
-        .into_iter()
-        .find(|candidate| candidate.is_file())
-    {
+    if let Some(source) = candidates.iter().find(|candidate| candidate.is_file()) {
         let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
         let copy = out_dir.join("bevy_diligent_core.lib");
         // Skip the copy when an identical copy is already in place (the
         // engine lib is ~600 MB; the script re-runs on `rerun-if-changed`).
-        let up_to_date = copy_up_to_date(&copy, &source);
-        if up_to_date || fs::copy(&source, &copy).is_ok() {
+        let up_to_date = copy_up_to_date(&copy, source);
+        if up_to_date || fs::copy(source, &copy).is_ok() {
             println!("cargo:rustc-link-search=native={}", out_dir.display());
             println!("cargo:rustc-link-lib=bevy_diligent_core");
         } else {
@@ -164,6 +168,13 @@ fn emit_windows_diligent_links(manifest_dir: &Path) {
         // Refresh the copy whenever the engine library changes.
         println!("cargo:rerun-if-changed={}", source.display());
     } else {
+        // Cargo may run this script before diligent-sys creates the library.
+        // Watch the missing candidates so that a later build retries the bridge.
+        // Once a source exists, only watch that file to avoid rebuilding forever
+        // because the unused alternative paths do not exist.
+        for candidate in candidates {
+            println!("cargo:rerun-if-changed={}", candidate.display());
+        }
         println!(
             "cargo:warning=bevy_render: DiligentCore.lib not found; \
              the final link will fail (run the diligent-sys build first)"
@@ -174,5 +185,78 @@ fn emit_windows_diligent_links(manifest_dir: &Path) {
     println!("cargo:rustc-link-lib=nvapi64");
     for lib in ["d3d12", "dxgi", "d3dcompiler", "shlwapi", "comdlg32"] {
         println!("cargo:rustc-link-lib={lib}");
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestLibraries {
+        directory: PathBuf,
+        source: PathBuf,
+        copy: PathBuf,
+    }
+
+    impl TestLibraries {
+        fn new() -> Self {
+            static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+            let directory = env::temp_dir().join(format!(
+                "bevy-native-copy-{}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&directory).unwrap();
+            let libraries = Self {
+                source: directory.join("source.lib"),
+                copy: directory.join("copy.lib"),
+                directory,
+            };
+            fs::write(&libraries.source, b"library-a").unwrap();
+            fs::write(&libraries.copy, b"library-a").unwrap();
+            libraries
+        }
+    }
+
+    impl Drop for TestLibraries {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.source);
+            let _ = fs::remove_file(&self.copy);
+            let _ = fs::remove_dir(&self.directory);
+        }
+    }
+
+    #[test]
+    fn library_copy_cache_tracks_content_and_missing_sources() {
+        let libraries = TestLibraries::new();
+        assert!(copy_up_to_date(&libraries.copy, &libraries.source));
+        fs::write(&libraries.source, b"library-b").unwrap();
+        assert!(!copy_up_to_date(&libraries.copy, &libraries.source));
+        fs::remove_file(&libraries.source).unwrap();
+        assert!(!copy_up_to_date(&libraries.copy, &libraries.source));
+    }
+
+    #[test]
+    fn unreadable_libraries_cannot_validate_the_copy_cache() {
+        let libraries = TestLibraries::new();
+        let exclusive_open = |path| {
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(path)
+                .unwrap()
+        };
+        let _source_lock = exclusive_open(&libraries.source);
+        let _copy_lock = exclusive_open(&libraries.copy);
+        // Metadata remains available, but Windows denies both content reads.
+        assert_eq!(
+            libraries.copy.metadata().unwrap().len(),
+            libraries.source.metadata().unwrap().len()
+        );
+        assert!(content_hash(&libraries.copy).is_none());
+        assert!(content_hash(&libraries.source).is_none());
+        assert!(!copy_up_to_date(&libraries.copy, &libraries.source));
     }
 }
